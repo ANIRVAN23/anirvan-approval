@@ -50,6 +50,17 @@
 
 <h1>Anirvan — approve</h1>
 <p class="sub">Read this in full. Your signature covers exactly these bytes.</p>
+<!--
+  VERSION BANNER. Deliberately visible on the page, not buried in a comment.
+
+  Whether the deployed page is the corrected one is a question that came up in
+  practice, and answering it needed view-source on a phone -- which is exactly
+  the kind of check that does not get done. A page that states its own version
+  on its face can be verified in one glance, by anyone, without tooling.
+
+  Bump PAGE_VERSION whenever this file changes in any way that matters.
+-->
+<p class="sub" id="version">page version: checking…</p>
 
 <pre id="text">No approval text in the link.</pre>
 <p class="digest" id="digest"></p>
@@ -62,6 +73,14 @@
 <script>
 const $ = id => document.getElementById(id);
 const RP_ID = location.hostname;
+
+// v2 is the corrected page: a distinct random user.id per credential (so a new
+// enrolment ADDS rather than REPLACES), no authenticatorAttachment restriction
+// (so hardware keys and third-party providers are offered), and a credential
+// label. v1 had none of those and could destroy an existing passkey.
+const PAGE_VERSION = 'v2-2026-08-29';
+$('version').textContent =
+  'page version: ' + PAGE_VERSION + ' — enrolment asks for a credential name';
 
 // The approval text, from the fragment. Never sent to any server.
 let TEXT = "";
@@ -105,23 +124,52 @@ function emit(label, obj) {
 
 $('enrol').onclick = async () => {
   try {
+    const label = (prompt('Name this credential (e.g. pixel-2026, yubikey-5c):') || '').trim();
+    if (!label) { show('Enrolment cancelled: a credential needs a label.', 'err'); return; }
+    // Advisory only, and no decision depends on it: it lets the agent tell
+    // whether the set has independent anchors or several copies of one failure
+    // mode. Blank is allowed -- an unknown provider is reported as unknown
+    // rather than guessed.
+    const provider = (prompt('Where is this key kept? (google-password-manager, '
+      + 'hardware-key, icloud-keychain, bitwarden, 1password - blank if unsure)') || '').trim();
+    // A DISTINCT user.id per credential, and this is load-bearing. A resident
+    // credential is keyed on (rpId, user.id): enrolling again with the SAME
+    // user.id makes the authenticator REPLACE the existing passkey rather than
+    // add one -- which would destroy the pinned key while the pin still names
+    // its id, i.e. a total lockout. The first version of this page used the
+    // constant 'anirvan', so re-clicking Enrol on the enrolled phone would have
+    // done exactly that.
+    const handle = crypto.getRandomValues(new Uint8Array(16));
     const cred = await navigator.credentials.create({ publicKey: {
       challenge: crypto.getRandomValues(new Uint8Array(32)),
       rp: { id: RP_ID, name: 'Anirvan approval' },
-      user: { id: new TextEncoder().encode('anirvan'), name: 'anirvan', displayName: 'Anirvan' },
+      user: { id: handle, name: 'anirvan (' + label + ')', displayName: 'Anirvan - ' + label },
       // EdDSA first: if the device offers it, the agent's existing Ed25519
       // verifier covers the whole path and no P-256 code is needed.
       pubKeyCredParams: [{ type:'public-key', alg:-8 }, { type:'public-key', alg:-7 }],
-      authenticatorSelection: { authenticatorAttachment:'platform', residentKey:'required', userVerification:'required' },
+      // authenticatorAttachment is deliberately NOT set. Pinning it to
+      // 'platform' -- as the first version did -- excludes USB/NFC security
+      // keys, which is precisely the backup that fails independently of the
+      // phone and the Google account. Leaving it open lets the browser offer
+      // this device, another device, or a hardware key.
+      authenticatorSelection: { residentKey:'required', userVerification:'required' },
       timeout: 120000, attestation: 'none',
     }});
+    // The authenticator's own signed flag byte. BE says whether this key may
+    // leave the hardware that made it; BS says whether a copy exists already.
+    // Measured here rather than asked about, because a person cannot know it.
+    let flags = -1;
+    try { flags = new Uint8Array(cred.response.getAuthenticatorData())[32]; } catch (e) { }
     emit('Enrolled', {
-      kind: 'anirvan.pin/1',
+      kind: 'anirvan.credential/1',
+      label: label,
+      provider: provider,
       credential_id: cred.id,
       public_key_spki: b64u(cred.response.getPublicKey()),
       algorithm: cred.response.getPublicKeyAlgorithm(),
       origin: location.origin,
       rp_id: RP_ID,
+      observed_flags: flags,
     });
   } catch (e) { show('Enrolment failed: ' + e, 'err'); }
 };
